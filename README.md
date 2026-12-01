@@ -20,9 +20,8 @@ driver. The `main` installation guide covers the original Alpine/Phosh build.*
 | [Bluetooth MT6628](https://github.com/kz-creator/lenovo-b8000h-linux/blob/hardware-update/linux-port/drivers/mt6628/README.md#bluetooth-on-mt6628) | На k22 подтверждены сопряжение и слышимый звук A2DP. На k30 контроллер зарегистрировался как `hci0` при работающем Wi-Fi |
 | [Встроенный микрофон](https://github.com/kz-creator/lenovo-b8000h-linux/blob/hardware-update/linux-port/drivers/mt6589-capture/README.md) | Экспериментальный ALSA-драйвер. На k22 проверена короткая запись |
 
-В более поздних сборках проверены двойная загрузка Алиса/Phosh с eMMC,
-исправленный центр приложений Phosh, захват RAW-кадров фронтальной камеры
-OV9760 на k30 и прототип HomeOS на Qt Quick с выводом через SGX544.
+В более поздних сборках проверены исправление запуска центра приложений
+Phosh и захват RAW-кадров с фронтальной камеры OV9760 на k30.
 [История разработки и результаты испытаний](https://github.com/kz-creator/lenovo-b8000h-linux/blob/hardware-update/docs/development-progress.md).
 
 ## Для какого устройства
