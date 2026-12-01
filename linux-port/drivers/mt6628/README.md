@@ -11,7 +11,7 @@ points with Linux APIs:
   blocks, firmware_class loading, native SDIO IRQ and a cfg80211/nl80211
   station interface named `wlan%d`;
 - no WEXT private ioctls, procfs HAL ABI, Android wakelocks, early-suspend,
-  BT, FM or GPS drivers.
+  FM or GPS drivers.
 
 The hardware constants were checked against the Lenovo GPL sources, not taken
 on trust from `docs/mt6628-vendor-map.md`: GPIO14 PMU_EN, GPIO225 RST,
@@ -19,7 +19,32 @@ GPIO26/EINT8 BGF (level low), GPIO128/EINT9 Wi-Fi (level low), UART3, MSDC3,
 SDIO ID `037a:6628`, function 1 and block size 512. Default delays are RTC
 100 ms, off 10 ms, reset 30 ms and on 100 ms.
 
-## Build
+## Bluetooth on MT6628
+
+`btmtk_stp.ko` exposes an HCI controller over the same STP transport as WMT.
+Build it together with the WMT and WLAN modules against a prepared matching
+kernel tree with `CONFIG_BT=m`. The [k22 config patch](../../patches/0038-b8000h22-bluetooth-modules.config.patch)
+targets the recorded k22 configuration. Build the kernel's Bluetooth stack
+and the external modules from the same configuration. Stage the external
+source tree in a path without spaces and run from that directory.
+
+```sh
+make -C "$KERNEL_DIR" M="$PWD" ARCH=arm LLVM=1 modules
+modinfo -F vermagic ./btmtk_stp.ko
+python3 tests/test_transport.py
+```
+
+BlueZ and an A2DP audio stack are needed for pairing and sound. Provide this
+tablet's Bluetooth address through the `bdaddr` module parameter (12 hex
+digits) or `mt6628_bdaddr` firmware file (six binary bytes). The module
+shares power and transport with Wi-Fi. Keep WMT, WLAN and Bluetooth modules
+from the same build.
+
+On k22, pairing and audible A2DP playback were confirmed on an external
+speaker. On k30, the controller registered as `hci0` and Wi-Fi stayed up.
+The Wi-Fi bring-up notes below refer to the earlier build.
+
+## Wi-Fi build
 
 From PowerShell (not Git Bash):
 

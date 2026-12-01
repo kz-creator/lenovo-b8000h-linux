@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 
 obj-m += wmt.o
+obj-$(CONFIG_BT) += btmtk_stp.o
 obj-m += wlan_mt6628.o
 
 ccflags-y += -DLINUX -DMT6628 -D_HIF_SDIO=1

@@ -1,16 +1,15 @@
 # Linux (Alpine + Phosh) для Lenovo YOGA Tablet 10 B8000-H
 
-*English summary: an experimental port of mainline-based Linux 7.1 (TeamYogaBlade2
-kernel + ~37 device patches) with Alpine Linux and the Phosh mobile shell to the
-Lenovo YOGA Tablet 10 **B8000-H** (MT8389/MT6589, 3G). Display, touch, Wi-Fi,
-speakers, charging and a GPU-composited Phosh (PowerVR SGX544 via libhybris and
-the stock Android 4.4 blobs) work; the platform still crashes every 10–40 minutes.
-Alpha quality, for enthusiasts. Documentation is in Russian.*
+*English summary: an experimental Linux 7.1 port for the Lenovo YOGA Tablet 10
+**B8000-H** (MT8389/MT6589, 3G), based on TeamYogaBlade2. Alpine and Phosh run
+with PowerVR SGX544-accelerated compositing, Wi-Fi and speaker audio. Later
+hardware work includes H.264 decoding up to 720p, MT6628 Bluetooth with A2DP,
+and experimental ALSA microphone capture. These modules are available as
+sources. The installation guide describes the original Alpine/Phosh path.*
 
-> **Статус: альфа для энтузиастов. Работа над портом приостановлена.**
-> Ядро случайно падает раз в 10–40 минут (порча памяти, причина не найдена).
-> Для повседневного использования не годится. Установка стирает пользовательские
-> данные Android.
+> **Статус: экспериментальный порт.** В ранних сборках k22 наблюдались
+> случайные сбои ядра. Установка по инструкции ниже использует раздел USRDATA
+> и стирает пользовательские данные Android.
 
 ## Для какого устройства
 
@@ -31,16 +30,17 @@ Alpha quality, for enthusiasts. Documentation is in Russian.*
 | Звук через динамики | работает |
 | Батарея, зарядка до 2 А | работает; процент во время зарядки завышен |
 | SSH, USB | работает |
-| Наушники, микрофон | нет |
-| Bluetooth | нет (не портирован) |
-| 3G-модем, GPS, камеры | нет |
+| Наушники | поддержка не подтверждена |
+| Микрофон | экспериментальный [ALSA-захват](linux-port/drivers/mt6589-capture/README.md), короткая запись проверена на k22 |
+| Bluetooth MT6628 | [HCI/STP и A2DP](linux-port/drivers/mt6628/README.md#bluetooth-on-mt6628). Сопряжение и звук на внешней колонке подтверждены на k22 |
+| 3G-модем, GPS, камеры | в этой сборке поддержка не подтверждена |
 | Сон (suspend) | нет |
-| Центр приложений (GNOME Software) | падает — ошибка самого GNOME Software на 32-битном ARM |
+| Центр приложений (GNOME Software) | в исходной конфигурации сбой при запуске на armv7. В разработке проверено исправление |
 | GPU для самих приложений | невозможно: GTK4 требует OpenGL ES 3.0, у SGX544 только ES 2.0 |
-| Аппаратное декодирование видео | нет |
-| Стабильность | **случайные падения ядра раз в 10–40 минут**; `reboot` иногда зависает — держать Power 15–20 с |
+| Аппаратное декодирование видео | [VDEC H.264](linux-port/vdec/README.md) до 720p с libhybris и библиотеками стоковой прошивки. Исходники отдельного декодера и модуля |
+| Стабильность | на ранних сборках k22 наблюдались падения раз в 10–40 минут. Длительная стабильность требует проверки |
 
-Подробности по узлам — в `docs/`.
+Результаты поздних сборок описаны в [истории разработки](docs/development-progress.md).
 
 ## Скриншоты
 
@@ -72,7 +72,8 @@ Alpha quality, for enthusiasts. Documentation is in Russian.*
 - Ядро — [TeamYogaBlade2/linux](https://github.com/TeamYogaBlade2/linux/tree/blade/v7.1) `blade/v7.1` @ `7dd245445adf`
   плюс патчи из `linux-port/patches/`.
 - Внешние модули: GPU (`linux-port/drivers/pvrsrvkm`, `dc_nohw`, `ion-legacy`),
-  Wi-Fi (`linux-port/drivers/mt6628`), звук.
+  Wi-Fi и экспериментальный Bluetooth (`linux-port/drivers/mt6628`), звук.
+  Микрофон и VDEC собираются отдельно против ядра планшета.
 - Корневая система — `linux-port/build-rootfs.sh` (Alpine 3.24 armv7, `UI_PROFILE=phosh`).
 - GPU-стек: Debian armhf «островок» с libhybris (`linux-port/hybris/build-hybris.sh`) и phoc
   0.55.1 с патчем wlroots под Android EGL (`linux-port/hybris/build-phoc.sh`,
@@ -99,6 +100,7 @@ Alpha quality, for enthusiasts. Documentation is in Russian.*
 
 - [TeamYogaBlade2](https://github.com/TeamYogaBlade2/linux/tree/blade/v7.1) — ядро для семейства Yoga Tablet (blade);
 - [lenovo-b8000_postmarketos_files](https://github.com/TeamYogaBlade2/lenovo-b8000_postmarketos_files) — материалы postmarketOS по B8000;
+- [Haltia](https://github.com/haltia-de/device-lenovo-b8000h) — развитие публичного порта в отдельном форке;
 - [libhybris](https://github.com/libhybris/libhybris), Phosh/phoc, wlroots, Alpine Linux, Debian;
 - исходники PowerVR DDK 1.12 для MT6589 (bq Aquaris 5 HD, GPL/MIT);
 - участники темы B8000 на 4pda — стоковая прошивка.

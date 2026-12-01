@@ -26,6 +26,7 @@
 #include <linux/property.h>
 #include <linux/serdev.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #include "mt6628.h"
 
@@ -62,6 +63,15 @@ struct mt6628_wmt {
 	struct clk *clk32k;
 	struct mmc_host *mmc;
 	struct mutex lock;
+	struct mutex uart_lock;
+	struct work_struct ack_work;
+	struct completion tx_ack;
+	bool tx_pending;
+	bool tx_failed;
+	bool bt_enabled;
+	bool stopping;
+	mt6628_bt_rx_t bt_receive;
+	void *bt_context;
 	spinlock_t rx_lock;
 	struct completion response;
 	struct mt6628_stp_parser parser;
@@ -84,6 +94,20 @@ struct mt6628_wmt {
 
 static DEFINE_MUTEX(mt6628_global_lock);
 static struct mt6628_wmt *mt6628_global;
+
+static void mt6628_ack_work(struct work_struct *work);
+
+static void mt6628_rx_ack(struct mt6628_wmt *wmt, u8 ack)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&wmt->rx_lock, flags);
+	if (wmt->tx_pending && ack == wmt->tx_seq) {
+		wmt->tx_pending = false;
+		complete(&wmt->tx_ack);
+	}
+	spin_unlock_irqrestore(&wmt->rx_lock, flags);
+}
 
 static bool wmt_wifi_func_ctrl;
 module_param(wmt_wifi_func_ctrl, bool, 0644);
@@ -158,10 +182,18 @@ static void mt6628_parse_byte(struct mt6628_wmt *wmt, u8 byte)
 		if (p->hdr_pos != sizeof(p->hdr))
 			return;
 		p->payload_len = ((p->hdr[1] & 0x0f) << 8) | p->hdr[2];
-		if (!p->payload_len || p->payload_len > sizeof(p->payload) ||
+		if (p->payload_len > sizeof(p->payload) ||
 		    (wmt->stp_mode == MT6628_STP_FULL &&
-		     p->hdr[3] != (u8)(p->hdr[0] + p->hdr[1] + p->hdr[2])))
+		     p->hdr[3] != (u8)(p->hdr[0] + p->hdr[1] + p->hdr[2]))) {
 			mt6628_parser_reset(p);
+			return;
+		}
+		/* Vendor ACK-only frames have four bytes, no CRC. */
+		if (!p->payload_len) {
+			if (wmt->stp_mode == MT6628_STP_FULL)
+				mt6628_rx_ack(wmt, p->hdr[0] & 7);
+			mt6628_parser_reset(p);
+		}
 		return;
 	}
 
@@ -173,7 +205,7 @@ static void mt6628_parse_byte(struct mt6628_wmt *wmt, u8 byte)
 	if (p->crc_pos != sizeof(p->crc))
 		return;
 
-	type = p->hdr[1] >> 4;
+	type = (p->hdr[1] >> 4) & 7;
 	received_crc = p->crc[0] | (p->crc[1] << 8);
 	expected_crc = crc16(0, p->payload, p->payload_len);
 	if (wmt->stp_mode == MT6628_STP_FULL && received_crc != expected_crc) {
@@ -182,10 +214,28 @@ static void mt6628_parse_byte(struct mt6628_wmt *wmt, u8 byte)
 				     received_crc, expected_crc);
 		goto out;
 	}
-	if (wmt->stp_mode == MT6628_STP_FULL)
-		wmt->rx_ack = (((p->hdr[0] >> 3) & 7) + 1) & 7;
+	if (wmt->stp_mode == MT6628_STP_FULL) {
+		u8 seq = (p->hdr[0] >> 3) & 7;
+
+		mt6628_rx_ack(wmt, p->hdr[0] & 7);
+		/* ACK the last accepted sequence, never deliver duplicates. */
+		if (seq != ((READ_ONCE(wmt->rx_ack) + 1) & 7)) {
+			schedule_work(&wmt->ack_work);
+			goto out;
+		}
+		WRITE_ONCE(wmt->rx_ack, seq);
+		schedule_work(&wmt->ack_work);
+	}
 	if (type == MT6628_WMT_TYPE)
 		mt6628_deliver_packet(wmt, p->payload, p->payload_len);
+	else if (type == 0) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&wmt->rx_lock, flags);
+		if (wmt->bt_receive)
+			wmt->bt_receive(wmt->bt_context, p->payload, p->payload_len);
+		spin_unlock_irqrestore(&wmt->rx_lock, flags);
+	}
 out:
 	mt6628_parser_reset(p);
 }
@@ -221,47 +271,86 @@ static const struct serdev_device_ops mt6628_serdev_ops = {
 static int mt6628_uart_write(struct mt6628_wmt *wmt, const u8 *buf, size_t len)
 {
 	ssize_t written;
+	int ret = 0;
 
+	mutex_lock(&wmt->uart_lock);
+	if (READ_ONCE(wmt->stopping)) {
+		mutex_unlock(&wmt->uart_lock);
+		return -ESHUTDOWN;
+	}
 	if (debug_io)
 		dev_info(&wmt->serdev->dev, "tx %zu: %*ph\n", len,
 			 (int)min_t(size_t, len, 32), buf);
 	written = serdev_device_write(wmt->serdev, buf, len,
 				      MT6628_XFER_TIMEOUT);
 	if (written < 0)
-		return written;
-	if (written != len)
-		return -EIO;
-	serdev_device_wait_until_sent(wmt->serdev, MT6628_XFER_TIMEOUT);
-	return 0;
+		ret = written;
+	else if (written != len)
+		ret = -EIO;
+	mutex_unlock(&wmt->uart_lock);
+	return ret;
 }
 
-static int mt6628_stp_send(struct mt6628_wmt *wmt, const u8 *payload,
-			   size_t len)
+static void mt6628_ack_work(struct work_struct *work)
+{
+	struct mt6628_wmt *wmt = container_of(work, struct mt6628_wmt, ack_work);
+	u8 ack[] = { 0x80 | READ_ONCE(wmt->rx_ack), 0, 0, 0 };
+
+	ack[3] = ack[0];
+	if (mt6628_uart_write(wmt, ack, sizeof(ack)))
+		dev_warn_ratelimited(&wmt->serdev->dev, "STP ACK write failed\n");
+}
+
+/* Caller holds wmt->lock. Conservative window of one (vendor permits seven).
+ * The UART mutex is released before waiting: RX ACK work must make progress. */
+static int mt6628_stp_send(struct mt6628_wmt *wmt, u8 type,
+			   const u8 *payload, size_t len)
 {
 	u8 *packet;
 	u16 crc;
-	int ret;
+	int ret, attempt;
+	unsigned long flags;
+	bool full = wmt->stp_mode == MT6628_STP_FULL;
 
-	if (!len || len > 0xfff)
+	if (!len || len > MT6628_RX_MAX)
 		return -EINVAL;
+	if (wmt->tx_failed)
+		return -EIO;
 	packet = kmalloc(len + 6, GFP_KERNEL);
 	if (!packet)
 		return -ENOMEM;
 
-	packet[0] = wmt->stp_mode == MT6628_STP_FULL ?
-		0x80 | (wmt->tx_seq << 3) | wmt->rx_ack : 0x80;
-	packet[1] = (MT6628_WMT_TYPE << 4) | ((len >> 8) & 0x0f);
+	packet[1] = (type << 4) | ((len >> 8) & 0x0f);
 	packet[2] = len & 0xff;
-	packet[3] = wmt->stp_mode == MT6628_STP_FULL ?
-		(u8)(packet[0] + packet[1] + packet[2]) : 0;
 	memcpy(packet + 4, payload, len);
 	crc = wmt->stp_mode == MT6628_STP_FULL ? crc16(0, payload, len) : 0;
 	packet[len + 4] = crc & 0xff;
 	packet[len + 5] = crc >> 8;
 
-	ret = mt6628_uart_write(wmt, packet, len + 6);
-	if (!ret && wmt->stp_mode == MT6628_STP_FULL)
+	spin_lock_irqsave(&wmt->rx_lock, flags);
+	reinit_completion(&wmt->tx_ack);
+	wmt->tx_pending = full;
+	spin_unlock_irqrestore(&wmt->rx_lock, flags);
+	for (attempt = 0; attempt < 3; attempt++) {
+		packet[0] = full ? 0x80 | (wmt->tx_seq << 3) |
+			READ_ONCE(wmt->rx_ack) : 0x80;
+		packet[3] = full ? (u8)(packet[0] + packet[1] + packet[2]) : 0;
+		ret = mt6628_uart_write(wmt, packet, len + 6);
+		if (ret || !full)
+			break;
+		if (wait_for_completion_timeout(&wmt->tx_ack,
+						msecs_to_jiffies(500)))
+			break;
+		ret = -ETIMEDOUT;
+	}
+	spin_lock_irqsave(&wmt->rx_lock, flags);
+	wmt->tx_pending = false;
+	if (!ret && full)
 		wmt->tx_seq = (wmt->tx_seq + 1) & 7;
+	/* Delivery is uncertain: do not reuse sequence or reset Wi-Fi's chip. */
+	if (ret)
+		wmt->tx_failed = true;
+	spin_unlock_irqrestore(&wmt->rx_lock, flags);
 	kfree(packet);
 	return ret;
 }
@@ -276,14 +365,20 @@ static int mt6628_xfer(struct mt6628_wmt *wmt, const u8 *cmd, size_t cmd_len,
 	reinit_completion(&wmt->response);
 	wmt->response_len = 0;
 	spin_unlock_irqrestore(&wmt->rx_lock, flags);
-	ret = mt6628_stp_send(wmt, cmd, cmd_len);
+	ret = mt6628_stp_send(wmt, MT6628_WMT_TYPE, cmd, cmd_len);
 	if (ret)
 		return ret;
-	if (!wait_for_completion_timeout(&wmt->response, MT6628_XFER_TIMEOUT))
+	if (!wait_for_completion_timeout(&wmt->response, MT6628_XFER_TIMEOUT)) {
+		/* A late reply must not satisfy the next WMT transaction. */
+		wmt->tx_failed = true;
 		return -ETIMEDOUT;
-	if (wmt->response_len != expected_len)
+	}
+	if (wmt->response_len != expected_len) {
+		wmt->tx_failed = true;
 		return -EPROTO;
+	}
 	if (expected && memcmp(wmt->response_buf, expected, expected_len)) {
+		wmt->tx_failed = true;
 		dev_err(&wmt->serdev->dev,
 			"unexpected WMT event for opcode %#x\n", cmd[1]);
 		return -EPROTO;
@@ -514,7 +609,8 @@ static int mt6628_chip_init(struct mt6628_wmt *wmt)
 
 	wmt->stp_mode = MT6628_STP_MANDATORY;
 	wmt->tx_seq = 0;
-	wmt->rx_ack = 0;
+	wmt->rx_ack = 7;
+	wmt->tx_failed = false;
 	mt6628_parser_reset(&wmt->parser);
 	serdev_device_set_baudrate(wmt->serdev, 115200);
 	serdev_device_set_flow_control(wmt->serdev, false);
@@ -583,7 +679,7 @@ static int mt6628_chip_init(struct mt6628_wmt *wmt)
 
 	wmt->stp_mode = MT6628_STP_FULL;
 	wmt->tx_seq = 0;
-	wmt->rx_ack = 0;
+	wmt->rx_ack = 7;
 	msleep(10);
 	ret = mt6628_xfer(wmt, wmt_query_stp, sizeof(wmt_query_stp),
 			  wmt_query_stp_full_evt, sizeof(wmt_query_stp_full_evt));
@@ -674,6 +770,143 @@ out:
 }
 EXPORT_SYMBOL_GPL(mt6628_wmt_wifi_off);
 
+int mt6628_wmt_bt_register(mt6628_bt_rx_t receive, void *context)
+{
+	struct mt6628_wmt *wmt;
+	unsigned long flags;
+	int ret = 0;
+
+	if (!receive || !context)
+		return -EINVAL;
+	mutex_lock(&mt6628_global_lock);
+	wmt = mt6628_global;
+	if (!wmt) {
+		ret = -ENODEV;
+		goto out;
+	}
+	spin_lock_irqsave(&wmt->rx_lock, flags);
+	if (wmt->bt_receive)
+		ret = -EBUSY;
+	else {
+		wmt->bt_context = context;
+		wmt->bt_receive = receive;
+	}
+	spin_unlock_irqrestore(&wmt->rx_lock, flags);
+out:
+	mutex_unlock(&mt6628_global_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6628_wmt_bt_register);
+
+void mt6628_wmt_bt_unregister(void *context)
+{
+	struct mt6628_wmt *wmt;
+	unsigned long flags;
+
+	mutex_lock(&mt6628_global_lock);
+	wmt = mt6628_global;
+	if (wmt) {
+		spin_lock_irqsave(&wmt->rx_lock, flags);
+		if (wmt->bt_context == context) {
+			wmt->bt_receive = NULL;
+			wmt->bt_context = NULL;
+		}
+		spin_unlock_irqrestore(&wmt->rx_lock, flags);
+	}
+	mutex_unlock(&mt6628_global_lock);
+}
+EXPORT_SYMBOL_GPL(mt6628_wmt_bt_unregister);
+
+static int mt6628_bt_control(bool on)
+{
+	const u8 cmd[] = { 1, 6, 2, 0, 0, on };
+	const u8 evt[] = { 2, 6, 1, 0, 0 };
+	struct mt6628_wmt *wmt;
+	int ret = 0;
+
+	mutex_lock(&mt6628_global_lock);
+	wmt = mt6628_global;
+	if (!wmt) {
+		ret = -ENODEV;
+		goto out;
+	}
+	mutex_lock(&wmt->lock);
+	if (wmt->bt_enabled == on)
+		goto unlock;
+	if (on && !wmt->initialized) {
+		ret = mt6628_power_on(wmt);
+		if (!ret)
+			ret = mt6628_chip_init(wmt);
+		if (ret) {
+			if (!wmt->users)
+				mt6628_power_off(wmt);
+			goto unlock;
+		}
+	}
+	ret = mt6628_xfer(wmt, cmd, sizeof(cmd), evt, sizeof(evt));
+	if (!ret) {
+		wmt->bt_enabled = on;
+		if (on)
+			wmt->users++;
+		else
+			wmt->users--;
+	}
+	/* Keep the existing probe/SDIO power reference. BT never resets Wi-Fi.
+	 * Failed off retains its reference: hardware state is unknown. */
+unlock:
+	mutex_unlock(&wmt->lock);
+out:
+	mutex_unlock(&mt6628_global_lock);
+	return ret;
+}
+
+int mt6628_wmt_bt_on(void)
+{
+	return mt6628_bt_control(true);
+}
+EXPORT_SYMBOL_GPL(mt6628_wmt_bt_on);
+
+int mt6628_wmt_bt_off(void)
+{
+	return mt6628_bt_control(false);
+}
+EXPORT_SYMBOL_GPL(mt6628_wmt_bt_off);
+
+int mt6628_wmt_bt_send(const u8 *data, size_t len)
+{
+	struct mt6628_wmt *wmt;
+	size_t frag;
+	int ret = 0;
+
+	if (!data || !len)
+		return -EINVAL;
+	mutex_lock(&mt6628_global_lock);
+	wmt = mt6628_global;
+	if (!wmt) {
+		ret = -ENODEV;
+		goto out;
+	}
+	mutex_lock(&wmt->lock);
+	if (!wmt->bt_enabled) {
+		ret = -ENETDOWN;
+		goto unlock;
+	}
+	while (len) {
+		frag = min_t(size_t, len, 1000);
+		ret = mt6628_stp_send(wmt, 0, data, frag);
+		if (ret)
+			break;
+		data += frag;
+		len -= frag;
+	}
+unlock:
+	mutex_unlock(&wmt->lock);
+out:
+	mutex_unlock(&mt6628_global_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6628_wmt_bt_send);
+
 static irqreturn_t mt6628_bgf_irq_thread(int irq, void *data)
 {
 	struct mt6628_wmt *wmt = data;
@@ -719,6 +952,9 @@ static int mt6628_wmt_probe(struct serdev_device *serdev)
 		return -ENOMEM;
 	wmt->serdev = serdev;
 	mutex_init(&wmt->lock);
+	mutex_init(&wmt->uart_lock);
+	INIT_WORK(&wmt->ack_work, mt6628_ack_work);
+	init_completion(&wmt->tx_ack);
 	spin_lock_init(&wmt->rx_lock);
 	init_completion(&wmt->response);
 	wmt->operational_baud = 2000000;
@@ -794,7 +1030,11 @@ err_global:
 err_wakeup:
 	device_init_wakeup(dev, false);
 err_close:
+	WRITE_ONCE(wmt->stopping, true);
+	mutex_lock(&wmt->uart_lock);
 	serdev_device_close(serdev);
+	mutex_unlock(&wmt->uart_lock);
+	cancel_work_sync(&wmt->ack_work);
 	return ret;
 }
 
@@ -811,7 +1051,11 @@ static void mt6628_wmt_remove(struct serdev_device *serdev)
 	mt6628_power_off(wmt);
 	mutex_unlock(&wmt->lock);
 	device_init_wakeup(&serdev->dev, false);
+	WRITE_ONCE(wmt->stopping, true);
+	mutex_lock(&wmt->uart_lock);
 	serdev_device_close(serdev);
+	mutex_unlock(&wmt->uart_lock);
+	cancel_work_sync(&wmt->ack_work);
 }
 
 static const struct of_device_id mt6628_wmt_of_match[] = {
@@ -825,6 +1069,7 @@ static struct serdev_device_driver mt6628_wmt_driver = {
 	.remove = mt6628_wmt_remove,
 	.driver = {
 		.name = "mt6628-wmt",
+		.suppress_bind_attrs = true,
 		.of_match_table = mt6628_wmt_of_match,
 	},
 };
